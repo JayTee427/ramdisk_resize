@@ -1,41 +1,186 @@
 ﻿[
     {
-        "Test":  "T1 VerifyOnly on copy",
+        "Test":  "M1 step 1: TEMP moved, driver off",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step off; start 4; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M2 started again before the restart: nothing resized",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step off; start 4; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M3 step 2: backup copy, 6-\u003e12 GiB, driver on",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M4 disk does not come back: stops, TEMP stays safe",
+        "Result":  "PASS",
+        "Detail":  "exit 1; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M5 one damaged byte in a file is found, TEMP stays safe",
+        "Result":  "PASS",
+        "Detail":  "exit 1; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M6 step 3: normal use since the boot is accepted, TEMP back",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step final; start 3; temp Z:\\Temp String|Z:\\Temp String; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M7 step 4: finished",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step done; start 3; temp Z:\\Temp String|Z:\\Temp String; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M8 undo while the larger disk is in use",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step undo-off; start 4; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M9 original image back",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M10 original disk checked, TEMP back",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step final; start 3; temp Z:\\Temp String|Z:\\Temp String; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M11 finished at the old size",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step done; start 3; temp Z:\\Temp String|Z:\\Temp String; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M12 clean-up leaves only the image",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step ; start 3; temp Z:\\Temp String|Z:\\Temp String; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "T2 image path never missing during the run",
+        "Result":  "PASS",
+        "Detail":  "12486425 polls, 0 missing"
+    },
+    {
+        "Test":  "T2 permissions of the image unchanged",
+        "Result":  "PASS",
+        "Detail":  "O:BAG:S-1-5-21-<this PC>-513D:AI(A;ID;0x1201bf;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)"
+    },
+    {
+        "Test":  "T2 resize 6-\u003e8 GiB: image, registry, backup, state, manifest",
+        "Result":  "PASS",
+        "Detail":  "exit 0; length 8590196784; registry 2097152/2097152; phase done"
+    },
+    {
+        "Test":  "T2 VerifyOnly after resize",
         "Result":  "PASS",
         "Detail":  "exit 0"
     },
     {
-        "Test":  "T6a live image refused while RAMDisk runs",
+        "Test":  "T2 second run refused while results are pending",
         "Result":  "PASS",
         "Detail":  "exit 1"
     },
     {
-        "Test":  "T6b leftover state file refused (and not deleted)",
+        "Test":  "T3 result mounts read-only, chkdsk clean, contents = manifest",
+        "Result":  "PASS",
+        "Detail":  "chkdsk exit 0; volume 8.00 GiB; 32673 files; manifest match True"
+    },
+    {
+        "Test":  "T8 same-length impostor not mistaken for the original",
+        "Result":  "PASS",
+        "Detail":  "exit 0"
+    },
+    {
+        "Test":  "T9 damaged backup refused, nothing changed",
+        "Result":  "PASS",
+        "Detail":  "exit 1"
+    },
+    {
+        "Test":  "T5 rollback restores original bytes and registry",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T6c configured drive present refused",
+        "Test":  "T10 ReadyCheck on the live configuration",
+        "Result":  "PASS",
+        "Detail":  "    OK   Windows Driver Policy: evaluation (enforced = Windows refuses to load the RAMDisk driver) |     WARN Windows only tolerates this driver while it keeps being used. Don\u0027t leave the RAMDisk stopped for weeks, or Windows will start blocking it. |     WARN user TEMP is R:\\Temp. Move it to %LOCALAPPDATA%\\Temp and sign out/in before stopping the RAMDisk. |     WARN user TMP is R:\\Temp. Move it to %LOCALAPPDATA%\\Temp and sign out/in before stopping the RAMDisk. | READY. Settle any WARN/ASK lines above, then stop the RAMDisk."
+    },
+    {
+        "Test":  "M1 step 1: TEMP moved, driver off",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step off; start 4; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M20 undo before the restart",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step ; start 3; temp Y:\\Temp String|Y:\\Temp String; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M21 resize refused: original kept, driver on again",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/1572864; extra True"
+    },
+    {
+        "Test":  "M22a a damaged backup copy is noticed and made again",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M22 power cut between image and registry: next start repairs and finishes",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 3145728/3145728; extra True"
+    },
+    {
+        "Test":  "M23 undo after the driver refused the disk (no Active key, odd size)",
+        "Result":  "PASS",
+        "Detail":  "exit 0; step check; start 3; temp %USERPROFILE%\\AppData\\Local\\Temp ExpandString|%USERPROFILE%\\AppData\\Local\\Temp ExpandString; registry 1572864/; extra True"
+    },
+    {
+        "Test":  "T7 crash after Copy -\u003e image usable, -Rollback restores",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T6d GUI/console process running refused",
+        "Test":  "T7 crash after Mount -\u003e image usable, -Rollback restores",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T6e registry/image size mismatch refused",
+        "Test":  "T7 crash after Grow -\u003e image usable, -Rollback restores",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T6f dirty configured image refused even with -Force",
+        "Test":  "T7 crash after SwapLink -\u003e image usable, -Rollback restores",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T6g new size not larger refused",
+        "Test":  "T7 crash after Swap -\u003e image usable, -Rollback restores",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T7 crash after Dismount -\u003e image usable, -Rollback restores",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T7 crash after Finalize -\u003e image usable, -Rollback restores",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T4 fail after Swap -\u003e undone (resized kept as .resized-rejected)",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T4 fail after Registry -\u003e undone (resized kept as .resized-rejected)",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
@@ -60,12 +205,12 @@
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T4 fail after Grow -\u003e undone",
+        "Test":  "T4 fail after Verify -\u003e undone",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T4 fail after CheckAfter -\u003e undone",
+        "Test":  "T4 fail after SwapLink -\u003e undone",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
@@ -80,42 +225,57 @@
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T4 fail after Verify -\u003e undone",
+        "Test":  "T4 fail after Grow -\u003e undone",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T4 fail after Swap -\u003e undone (resized kept as .resized-rejected)",
+        "Test":  "T4 fail after CheckAfter -\u003e undone",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T4 fail after Registry -\u003e undone (resized kept as .resized-rejected)",
+        "Test":  "T7 crash after Registry -\u003e image usable, -Rollback restores",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T2 resize 6-\u003e8 GiB: image, registry, backup, state, manifest",
-        "Result":  "PASS",
-        "Detail":  "exit 0; length 8590196784; registry 2097152/2097152; phase done"
-    },
-    {
-        "Test":  "T2 VerifyOnly after resize",
+        "Test":  "T1 VerifyOnly on copy",
         "Result":  "PASS",
         "Detail":  "exit 0"
     },
     {
-        "Test":  "T2 second run refused while results are pending",
+        "Test":  "T6a live image refused while RAMDisk runs",
         "Result":  "PASS",
         "Detail":  "exit 1"
     },
     {
-        "Test":  "T3 result mounts read-only, chkdsk clean, contents = manifest",
+        "Test":  "T6b leftover state file refused (and not deleted)",
         "Result":  "PASS",
-        "Detail":  "chkdsk exit 0; volume 8.00 GiB; 32673 files; manifest match True"
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },
     {
-        "Test":  "T5 rollback restores original bytes and registry",
+        "Test":  "T6c configured drive present refused",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T6e registry/image size mismatch refused",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T6f dirty configured image refused even with -Force",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T6g new size not larger refused",
+        "Result":  "PASS",
+        "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
+    },
+    {
+        "Test":  "T6d GUI/console process running refused",
         "Result":  "PASS",
         "Detail":  "hash same; leftovers []; registry 1572864/1572864; attached 0"
     },

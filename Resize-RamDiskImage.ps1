@@ -25,8 +25,9 @@
       to the RAMDisk's drive letter. The live run and the tests take the same steps.
     * The file system is scanned before and after growing, and every file's SHA-256 must be
       unchanged.
-    * The original is replaced only after all checks pass, in one ReplaceFile call that keeps it
-      as <image>.pre-resize.bak. The registry is changed last, read back, and restored on failure.
+    * The original is replaced only after all checks pass: it first gets a second name (hard link)
+      <image>.pre-resize.bak, then one atomic rename puts the new file at the image path. The path is
+      never missing, even if power fails. The registry is changed last, read back, and restored on failure.
     * Any failure undoes everything. -Rollback undoes a completed run.
     * Progress is journaled to <image>.resize-state.json, and the console is logged to .\logs\.
 
@@ -34,8 +35,12 @@
   Image to resize. Defaults to the configured LoadImageFile.
 .PARAMETER NewSizeGB
   New disk size in GiB (must be larger than the current size).
+.PARAMETER ReadyCheck
+  Run this BEFORE stopping the RAMDisk. Read-only: checks everything that could keep the disk from coming
+  back (driver-signing policy, memory, space, registry, TEMP on the RAMDisk). Never opens the image.
 .PARAMETER VerifyOnly
-  Read-only check of an image: footer, UsedMap coverage, partition/NTFS sizes.
+  Read-only check of an image: footer, UsedMap coverage, partition/NTFS sizes. Don't run it on the live
+  image while the RAMDisk is starting: a held-open image makes the driver give up background updates.
 .PARAMETER Rollback
   Undo a resize: put <image>.pre-resize.bak back and restore SizeIn4kPages. The RAMDisk must be stopped.
 .PARAMETER PostCheck
@@ -47,9 +52,15 @@
 .PARAMETER ConfigKey
   Registry key holding the RAMDisk parameters. Defaults to the real driver key. Tests point it at a
   scratch key under HKCU, which exercises the full live path (registry included) on a copy.
+.PARAMETER Guided
+  Set by Migrate-RamDisk.ps1: leave out advice that only fits a run by hand.
 .PARAMETER FailAt
   Testing only: throw an injected failure right after the named phase completes.
+.PARAMETER Crash
+  Testing only: with -FailAt, kill the process instead (no cleanup), like a power cut at that point.
 
+.EXAMPLE
+  .\Resize-RamDiskImage.ps1 -ReadyCheck -NewSizeGB 8   # while the RAMDisk is still running
 .EXAMPLE
   .\Resize-RamDiskImage.ps1 -VerifyOnly -ImagePath G:\RAMDisk.img
 .EXAMPLE
@@ -62,28 +73,38 @@
 [CmdletBinding(DefaultParameterSetName = 'Resize')]
 param(
     [string]$ImagePath,
-    [Parameter(ParameterSetName = 'Resize')][int]$NewSizeGB,
+    [Parameter(ParameterSetName = 'Resize')][Parameter(ParameterSetName = 'ReadyCheck')][int]$NewSizeGB,
+    [Parameter(ParameterSetName = 'ReadyCheck', Mandatory)][switch]$ReadyCheck,
     [Parameter(ParameterSetName = 'Verify', Mandatory)][switch]$VerifyOnly,
     [Parameter(ParameterSetName = 'Rollback', Mandatory)][switch]$Rollback,
     [Parameter(ParameterSetName = 'PostCheck', Mandatory)][switch]$PostCheck,
     [Parameter(ParameterSetName = 'Resize')][switch]$Force,
+    [switch]$Guided,
     [string]$ConfigKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMDiskVE\Parameters',
     [Parameter(ParameterSetName = 'Resize')]
-    [ValidateSet('Copy', 'Prepare', 'Mount', 'CheckBefore', 'Grow', 'CheckAfter', 'Dismount', 'Finalize', 'Verify', 'Swap', 'Registry')]
-    [string]$FailAt
+    [ValidateSet('Copy', 'Prepare', 'Mount', 'CheckBefore', 'Grow', 'CheckAfter', 'Dismount', 'Finalize', 'Verify', 'SwapLink', 'Swap', 'Registry')]
+    [string]$FailAt,
+    [Parameter(ParameterSetName = 'Resize')][switch]$Crash
 )
 
 $ErrorActionPreference = 'Stop'
+# TEMP may be on the RAMDisk itself. When that disk is gone, Add-Type below (and so -Rollback) would fail,
+# so this process always uses a folder on the system drive.
+$safeTemp = @("$env:LOCALAPPDATA\Temp", "$env:SystemRoot\Temp") | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+if ($safeTemp) { $env:TEMP = $safeTemp; $env:TMP = $safeTemp }
 $Mode = $PSCmdlet.ParameterSetName
 $ActiveKey = "$ConfigKey\Active"
 $GuiProcesses = 'AMD_RAMDisk', 'RAMDisk', 'rdc', 'rdcq'
-$DriverErrors = 'Incorrect image|cannot load|Unable to open file for disk image load|Demand load from disk failed|data may be lost|marked dirty|Failed to read UsedMap'
+$DriverErrors = 'Incorrect image|cannot load|Unable to open file for disk image load|Demand load from disk failed|data may be lost|marked dirty|Failed to read|Background update failed|for background update|Failed to allocate'
 
 Add-Type -Language CSharp -TypeDefinition @'
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 public static class RdResize {
     public static readonly byte[] Magic = new Guid("8746ddf4-b44d-4af9-942c-752f92fb3da9").ToByteArray();
     public const int HeaderLen = 0x30;
@@ -99,6 +120,39 @@ public static class RdResize {
     public static void WriteAt(FileStream fs, long off, byte[] b) {
         fs.Seek(off, SeekOrigin.Begin); fs.Write(b, 0, b.Length);
     }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLinkW(string link, string existing, IntPtr sa);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileExW(string from, string to, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle h, [Out] uint[] info);
+    [DllImport("advapi32.dll")]
+    static extern int RegFlushKey(SafeRegistryHandle h);
+
+    public static void HardLink(string link, string existing) {
+        if (!CreateHardLinkW(link, existing, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error(), "hard link " + link + " failed: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+    }
+    // Atomic rename over an existing file (REPLACE_EXISTING | WRITE_THROUGH): the target path always exists.
+    public static void MoveReplace(string from, string to) {
+        if (!MoveFileExW(from, to, 0x1 | 0x8)) throw new Win32Exception(Marshal.GetLastWin32Error(), "rename to " + to + " failed: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+    }
+    static string FileId(string path) {
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            uint[] i = new uint[13];   // BY_HANDLE_FILE_INFORMATION: [7] volume serial, [11],[12] file index
+            if (!GetFileInformationByHandle(f.SafeFileHandle, i)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return i[7] + ":" + i[11] + ":" + i[12];
+        }
+    }
+    // True if both names refer to the same file (hard links).
+    public static bool SameFile(string a, string b) { return FileId(a) == FileId(b); }
+    // Writes text so that a power cut leaves either the old or the new content, never a partial file.
+    public static void WriteDurable(string path, string text) {
+        string tmp = path + ".new"; byte[] b = new System.Text.UTF8Encoding(false).GetBytes(text);
+        using (FileStream o = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)) { o.Write(b, 0, b.Length); o.Flush(true); }
+        MoveReplace(tmp, path);
+    }
+    public static void FlushKey(SafeRegistryHandle h) { int e = RegFlushKey(h); if (e != 0) throw new Win32Exception(e); }
 
     static string Hex(byte[] h) { return BitConverter.ToString(h).Replace("-", ""); }
 
@@ -188,11 +242,13 @@ public static class RdResize {
                 foreach (string s in skipTop) if (string.Equals(s, rel, StringComparison.OrdinalIgnoreCase)) skip = true;
                 if (skip) continue;
             }
-            FileAttributes a = File.GetAttributes(p);
+            FileAttributes a;
+            try { a = File.GetAttributes(p); } catch (Exception e) { outp.Add("F\t0\tUNREADABLE:" + e.GetType().Name + "\t" + rel); continue; }
             if ((a & FileAttributes.ReparsePoint) != 0) { outp.Add("R\t\t\t" + rel); continue; }
             if ((a & FileAttributes.Directory) != 0) { outp.Add("D\t\t\t" + rel); Walk(root, p, skipTop, outp, sha); continue; }
-            long len = new FileInfo(p).Length; string h;
+            long len = 0; string h;
             try {
+                len = new FileInfo(p).Length;
                 using (FileStream fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
                     h = Hex(sha.ComputeHash(fs));
             } catch (Exception e) { h = "UNREADABLE:" + e.GetType().Name; }
@@ -211,7 +267,11 @@ function Check($cond, $msg) { if (-not $cond) { throw "CHECK FAILED: $msg" }; Ok
 function GiB($b) { '{0:N2} GiB' -f ($b / 1GB) }
 function Strip-NtPath($p) { if ($p) { $p -replace '^\\\?\?\\', '' } }
 function Full-Path($p) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) }
-function Fail-Point($phase) { if ($FailAt -eq $phase) { throw "INJECTED FAILURE after phase '$phase' (-FailAt)" } }
+function Fail-Point($phase) {
+    if ($FailAt -ne $phase) { return }
+    if ($Crash) { Write-Host "INJECTED CRASH after phase '$phase'"; [Diagnostics.Process]::GetCurrentProcess().Kill(); Start-Sleep 30 }
+    throw "INJECTED FAILURE after phase '$phase' (-FailAt)"
+}
 function Is-Admin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
@@ -272,11 +332,15 @@ function Get-RegPages {
     [pscustomobject]$r
 }
 
+# Active is the driver's own copy of Parameters: made at every successful start, deleted when it refuses an image.
+# So after a failed start it is missing, and that must not stop a rollback.
 function Set-RegPages([long]$pages) {
+    $active = Test-Path -LiteralPath $ActiveKey
     Set-ItemProperty -LiteralPath $ConfigKey -Name SizeIn4kPages -Value ([int]$pages) -Type DWord
-    Set-ItemProperty -LiteralPath $ActiveKey -Name SizeIn4KPages -Value ([int]$pages) -Type DWord
+    if ($active) { Set-ItemProperty -LiteralPath $ActiveKey -Name SizeIn4KPages -Value ([int]$pages) -Type DWord }
+    foreach ($k in $ConfigKey, $ActiveKey | Where-Object { Test-Path -LiteralPath $_ }) { [RdResize]::FlushKey((Get-Item -LiteralPath $k).Handle) }   # on disk now, not in the lazy writer
     $rp = Get-RegPages
-    Check ($rp.Param -eq $pages -and $rp.Active -eq $pages -and $rp.ParamKind -eq 'DWord' -and $rp.ActiveKind -eq 'DWord') "registry SizeIn4kPages = $pages in Parameters and Active (read back)"
+    Check ($rp.Param -eq $pages -and $rp.ParamKind -eq 'DWord' -and (-not $active -or ($rp.Active -eq $pages -and $rp.ActiveKind -eq 'DWord'))) "registry SizeIn4kPages = $pages in Parameters $(if ($active) { 'and Active ' } else { '(no Active key; the driver makes it at its next start) ' })(read back)"
 }
 
 # The RAMDisk must be stopped and its GUI closed. Only meaningful for the configured image.
@@ -286,28 +350,60 @@ function Assert-Quiet {
     if ($drv -and (Test-Path -LiteralPath $drv)) { throw "$drv exists: the RAMDisk is running. Stop it first." }
     $gui = @(Get-Process -Name $GuiProcesses -ErrorAction SilentlyContinue)
     if ($gui.Count) { throw "RAMDisk GUI/console is running ($(($gui.Name | Sort-Object -Unique) -join ', ')). Close it first." }
+    if ($ConfigKey -eq $DefaultKey) {
+        $svc = Get-Service RAMDiskVE -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') {
+            $m = "the RAMDiskVE driver is still loaded (status $($svc.Status)) although $drv is absent"
+            if ($Mode -eq 'Resize') { throw "$m. Stop the RAMDisk in its GUI (reboot if the GUI asks for it), then try again." }
+            # A loaded driver writes to the image path at shutdown and would overwrite the restored original.
+            if ($Guided) { throw "$m. Restart Windows and start Migrate-RamDisk.cmd again." }
+            Warn $m
+        }
+    }
     Ok "RAMDisk stopped ($drv absent) and its GUI/console closed"
 }
 
 function Save-State($phase) {
     $state.phase = $phase; $state.updatedUtc = (Get-Date).ToUniversalTime().ToString('o')
-    $state | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
+    [RdResize]::WriteDurable($stateFile, ($state | ConvertTo-Json))
 }
 
-# Puts the original image back at $ImagePath if a swap happened. Never deletes anything:
-# a resized image that was in place is kept as $rejected.
-function Restore-Original([long]$origLen) {
-    $img = Get-Item -LiteralPath $ImagePath -ErrorAction SilentlyContinue
-    if ($img -and $img.Length -eq $origLen) { Ok "original image is in place at $ImagePath"; return }
-    if (-not (Test-Path -LiteralPath $bak)) { throw "Original not at $ImagePath and $bak not found: cannot restore automatically." }
-    if (-not $img) {
-        Move-Item -LiteralPath $bak -Destination $ImagePath
-    } else {
-        if (Test-Path -LiteralPath $rejected) { throw "$rejected already exists; move it away, then run -Rollback again." }
-        [IO.File]::Replace($bak, $ImagePath, $rejected, $true)
-        Info "resized image kept as $rejected"
+# Driver-signing policy (Windows, since April 2026): 'enforced' blocks this cross-signed 2016 driver from loading.
+function Get-DriverPolicy {
+    try {
+        $j = (& "$env:SystemRoot\System32\CiTool.exe" -lp -json | Out-String | ConvertFrom-Json).Policies
+        $on = @($j | Where-Object { $_.IsEnforced -and $_.IsAuthorized } | ForEach-Object { "$($_.PolicyID)".Trim('{}') })
+        if ($on -contains '8F9CB695-5D48-48D6-A329-7202B44607E3') { return 'enforced' }
+        if ($on -contains '784C4414-79F4-4C32-A6A5-F0FB42A51D0D') { return 'evaluation' }
+        if ($null -ne $j) { return 'off' }
+    } catch {}
+    'unknown'
+}
+
+# Puts the original image back at $ImagePath if a swap happened. Never deletes data: a resized image that
+# was in place is kept as $rejected. The backup's existence and file identity decide, not the file length:
+# a blank image made by the driver has the same length as the original.
+function Restore-Original([long]$origLen, [string]$sha) {
+    $img = Get-Item -LiteralPath $ImagePath -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $bak)) {
+        if (-not $img) { throw "Neither $ImagePath nor $bak exists: cannot restore automatically." }
+        if ($img.Length -ne $origLen) { throw "$ImagePath is not the original and $bak not found: cannot restore automatically." }
+        Ok "no swap to undo: original image is in place at $ImagePath"; return
     }
-    Check ((Get-Item -LiteralPath $ImagePath).Length -eq $origLen) "original image restored to $ImagePath"
+    if ($img -and [RdResize]::SameFile($ImagePath, $bak)) {
+        Remove-Item -LiteralPath $bak -Force      # second name of the same file; the image itself stays
+        Ok "no swap to undo: original image is in place at $ImagePath"; return
+    }
+    if ($sha) { Check ([RdResize]::HashFile($bak) -eq $sha) "backup is byte-identical to the original (SHA-256)" }
+    if ($img) {
+        if (Test-Path -LiteralPath $rejected) {
+            # A restore that was interrupted between the link and the rename leaves both names on one file.
+            if (-not [RdResize]::SameFile($rejected, $ImagePath)) { throw "$rejected already exists; move it away, then run -Rollback again." }
+        } else { [RdResize]::HardLink($rejected, $ImagePath) }
+        Info "replaced image kept as $rejected"
+    }
+    [RdResize]::MoveReplace($bak, $ImagePath)
+    Check ((Get-Item -LiteralPath $ImagePath -Force).Length -eq $origLen) "original image restored to $ImagePath"
 }
 
 function Scan-Volume($vol, $when) {
@@ -343,12 +439,14 @@ function Compare-Manifest($a, $b, $what) {
 function Invoke-Resize {
     $lock = $null; $fs = $null; $mounted = $false; $swapped = $false; $regChanged = $false; $origLen = 0
     $ownsFiles = $false     # true once this run may have created work/manifest/state files (cleanup only touches those)
+    # Ctrl+C would skip the cleanup in 'catch', so it is ignored while this runs. (Closing the window or a crash: use -Rollback.)
+    $ctrlC = $false; try { [Console]::TreatControlCAsInput = $true; $ctrlC = $true } catch {}
     try {
         Step "Preflight"
         Check (Is-Admin) "running elevated"
         if (-not $NewSizeGB) { throw "Specify -NewSizeGB." }
         Check (Test-Path -LiteralPath $ImagePath -PathType Leaf) "image exists: $ImagePath"
-        foreach ($p in $work, $bak, $stateFile, $rejected, $manifestFile) {
+        foreach ($p in $work, $bak, $stateFile, "$stateFile.new", $rejected, $manifestFile) {
             if (Test-Path -LiteralPath $p) { throw "Leftover from a previous run: $p. If a run was interrupted, use -Rollback; otherwise inspect and remove it." }
         }
         Ok "no leftovers from a previous run"
@@ -357,6 +455,7 @@ function Invoke-Resize {
             Check ($cfgSave -and (Full-Path $cfgSave) -eq $ImagePath) "SaveImageFile is the same file as LoadImageFile"
             Check ([bool]$cfg.DiskDrive) "DiskDrive configured ($($cfg.DiskDrive))"
             Assert-Quiet
+            if ($ConfigKey -eq $DefaultKey -and (Get-DriverPolicy) -eq 'enforced') { throw "Windows Driver Policy is in ENFORCEMENT mode: Windows will not load the RAMDisk driver at any size. Solve that first." }
         } else {
             Info "target is NOT the configured image: registry will not be changed"
         }
@@ -366,6 +465,8 @@ function Invoke-Resize {
         $newLen = $newDisk + [RdResize]::HeaderLen + [RdResize]::BitmapBytes($newPages)
         $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
         Check ($newDisk -le $ram - 8GB) "new size $(GiB $newDisk) leaves at least 8 GiB of RAM ($(GiB $ram) installed)"
+        $avail = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1KB
+        if ($isConfigured -and $avail -lt $newDisk + 2GB) { Warn "only $(GiB $avail) of memory is free now; close programs before starting the $(GiB $newDisk) disk" }
         if ($newDisk -gt $ram / 2) { Warn "new size is more than half of installed RAM" }
         $free = (Get-PSDrive ([IO.Path]::GetPathRoot($ImagePath).Substring(0, 1))).Free
         Check ($free -gt $newLen + 1GB) "free space on $([IO.Path]::GetPathRoot($ImagePath)) $(GiB $free) (need $(GiB ($newLen + 1GB)))"
@@ -531,9 +632,13 @@ function Invoke-Resize {
         $lock.Dispose(); $lock = $null
         $o = Get-Item -LiteralPath $ImagePath -Force
         Check ($o.Length -eq $origLen -and $o.LastWriteTimeUtc -eq $origLwt) "original unchanged during the run (length and LastWriteTime)"
+        # The new file gets the original's permissions (a rename keeps the work file's own).
+        Set-Acl -LiteralPath $work -AclObject (Get-Acl -LiteralPath $ImagePath)
         Save-State 'swapping'
         $swapped = $true    # from here on, cleanup must consider the swap
-        [IO.File]::Replace($work, $ImagePath, $bak, $true)
+        [RdResize]::HardLink($bak, $ImagePath)          # the original now has two names
+        Fail-Point 'SwapLink'
+        [RdResize]::MoveReplace($work, $ImagePath)      # atomic: the path holds the old or the new file, never nothing
         Check ((Get-Item -LiteralPath $ImagePath).Length -eq $newLen) "resized image is at $ImagePath"
         Check ((Get-Item -LiteralPath $bak).Length -eq $origLen) "original kept at $bak"
         $state.swappedUtc = (Get-Date).ToUniversalTime().ToString('o'); Save-State 'swapped'
@@ -549,9 +654,10 @@ function Invoke-Resize {
         Save-State 'done'
         Fail-Point 'Registry'
 
+        if ($Guided) { Ok "resize finished"; return }
         Write-Host ""
         if ($isConfigured) {
-            Write-Host "DONE. Start the RAMDisk (fresh GUI, change nothing), then immediately run:" -ForegroundColor Green
+            Write-Host "DONE. Open the RAMDisk GUI fresh. It must show $($NewSizeGB * 1024) MB and 'load' the image. Change nothing, press Start.`nIf it warns that the image could be OVERWRITTEN, answer NO and run -Rollback. After the start, immediately run:" -ForegroundColor Green
             Write-Host "    $PSCommandPath -PostCheck$(if ($ConfigKey -ne $DefaultKey) { " -ConfigKey '$ConfigKey'" })" -ForegroundColor Green
             Write-Host "If anything is wrong: stop the RAMDisk and run -Rollback. Keep $bak until you're satisfied." -ForegroundColor Green
         } else {
@@ -571,7 +677,7 @@ function Invoke-Resize {
         }
         if ($lock) { $lock.Dispose(); $lock = $null }
         if ($swapped) {
-            try { Restore-Original $origLen } catch { Write-Host "COULD NOT RESTORE THE ORIGINAL: $($_.Exception.Message)" -ForegroundColor Red }
+            try { Restore-Original $origLen $state.originalSha256 } catch { Write-Host "COULD NOT RESTORE THE ORIGINAL: $($_.Exception.Message)" -ForegroundColor Red }
         }
         if ($ownsFiles) {
             for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $work); $i++) {
@@ -592,6 +698,7 @@ function Invoke-Resize {
     finally {
         if ($fs) { $fs.Dispose() }
         if ($lock) { $lock.Dispose() }
+        if ($ctrlC) { try { [Console]::TreatControlCAsInput = $false } catch {} }
     }
 }
 
@@ -606,26 +713,30 @@ function Invoke-Rollback {
     if ((Test-Path -LiteralPath $work) -and (Get-DiskImage -ImagePath $work -ErrorAction SilentlyContinue).Attached) {
         Dismount-DiskImage -ImagePath $work | Out-Null; Ok "work file dismounted"
     }
-    Restore-Original ([long]$state.originalLength)
     if ($isConfigured) {
         $rp = Get-RegPages
-        Check (@($state.oldPages, $state.newPages) -contains $rp.Param) "registry holds a size from this run ($($rp.Param))"
+        if ($Guided -and @($state.oldPages, $state.newPages) -notcontains $rp.Param) { Warn "the registry holds a size that is not from this run ($($rp.Param)); it will be set to $($state.oldPages)" }
+        else { Check (@($state.oldPages, $state.newPages) -contains $rp.Param) "registry holds a size from this run ($($rp.Param))" }
+    }
+    Restore-Original ([long]$state.originalLength) $state.originalSha256
+    if ($isConfigured) {
         Set-RegPages ([long]$state.oldPages)
     }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Force; Ok "work file removed" }
     if (Test-Path -LiteralPath $manifestFile) { Remove-Item -LiteralPath $manifestFile -Force }
     $fs = [IO.File]::Open($ImagePath, 'Open', 'Read', 'Read')
     try { $img = Read-Image $fs; Check ($img.Pages -eq $state.oldPages) "restored image has $($img.Pages) pages" } finally { $fs.Dispose() }
-    if ($state.originalSha256) { Check ([RdResize]::HashFile($ImagePath) -eq $state.originalSha256) "restored image is byte-identical to the original (SHA-256)" }
-    $state.phase = 'rolled-back'; $state.updatedUtc = (Get-Date).ToUniversalTime().ToString('o')
-    $state | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
-    Write-Host "`nROLLED BACK. Start the RAMDisk; it will load the original $(GiB ($state.oldPages * 4096)) image." -ForegroundColor Green
+    Save-State 'rolled-back'
+    if (Test-Path -LiteralPath "$stateFile.new") { Remove-Item -LiteralPath "$stateFile.new" -Force }
+    if ($Guided) { return }
+    Write-Host "`nROLLED BACK. Start the RAMDisk from its GUI (after a GUI Stop, a reboot alone does not bring it back); it will load the original $(GiB ($state.oldPages * 4096)) image." -ForegroundColor Green
     Write-Host "Leftovers to delete when satisfied: $stateFile$(if (Test-Path -LiteralPath $rejected) { ", $rejected" })" -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------- post-check
 function Invoke-PostCheck {
     Step "Post-start check"
+    Check (Is-Admin) "running elevated"
     Check (Test-Path -LiteralPath $stateFile) "state file found: $stateFile"
     $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
     Check ($st.phase -eq 'done') "resize completed (phase=$($st.phase))"
@@ -638,15 +749,76 @@ function Invoke-PostCheck {
     foreach ($e in $ev) { Info ("event {0:yyyy-MM-dd HH:mm:ss}  {1}" -f $e.TimeCreated, ($e.Message -replace '\s+', ' ')) }
     $bad = @($ev | Where-Object { $_.Message -match $DriverErrors })
     Check ($bad.Count -eq 0) "no driver load errors since the swap"
-    Check (@($ev | Where-Object { $_.Message -match 'Version 2 image file found' }).Count -gt 0) "driver loaded a version-2 image since the swap"
+    if ($ConfigKey -eq $DefaultKey) { Check (@($ev | Where-Object { $_.Message -match 'Version 2 image file found' }).Count -gt 0) "driver loaded a version-2 image since the swap" }
     $drv = $cfg.DiskDrive
     Check (Test-Path -LiteralPath $drv) "$drv is present"
     $di = [IO.DriveInfo]::new($drv)
     Check ($di.DriveFormat -eq 'NTFS' -and $di.TotalSize -gt ($st.newPages * 4096) - 64MB) "$drv is NTFS, $(GiB $di.TotalSize)"
     $saved = [IO.File]::ReadAllLines($manifestFile)
-    $now = Get-Manifest $drv 'now'
-    Compare-Manifest $saved $now "$drv contents match the resized image"
+    $root = "\\?\$($drv.Substring(0, 2))\"
+    $now = Get-Manifest $root 'now'      # \\?\ so that paths over 260 characters work
+    # The disk is in use again, so new files are normal. Missing or changed ones are not.
+    $h = @{}; foreach ($l in $now) { $f = $l.Split("`t"); $h[$f[3]] = $l }
+    $missing = @(); $changed = @(); $locked = @()
+    foreach ($l in $saved) {
+        $path = $l.Split("`t")[3]
+        if (-not $h.ContainsKey($path)) { $missing += $path } elseif ($h[$path] -cne $l) { if ($h[$path] -match "`tUNREADABLE:") { $locked += $path } else { $changed += $path } }
+        $h.Remove($path)
+    }
+    # Programs use the disk again. A difference is normal if the file was written, or its folder changed, after the
+    # resize, or if a program holds the file open for writing. Damage would not update those times.
+    $normal = $h.Count
+    $changed = @(foreach ($p in $changed) {
+        if ([IO.File]::GetLastWriteTimeUtc("$root$p") -gt $since.ToUniversalTime()) { $normal++; continue }
+        try { [IO.File]::Open("$root$p", 'Open', 'Read', 'Read').Dispose(); $p } catch { $locked += $p }
+    })
+    $missing = @(foreach ($p in $missing) {
+        $up = $p; do { $up = if ($up.Contains('\')) { $up.Substring(0, $up.LastIndexOf('\')) } else { '' } } while ($up -and -not [IO.Directory]::Exists("$root$up"))
+        if ([IO.Directory]::GetLastWriteTimeUtc("$root$up") -gt $since.ToUniversalTime()) { $normal++ } else { $p }
+    })
+    if ($normal) { Info "$normal files or folders added, changed or deleted by programs since the resize (normal)" }
+    foreach ($p in ($locked | Select-Object -First 10)) { Info "in use, not compared: $p" }
+    foreach ($p in ($missing | Select-Object -First 20)) { Warn "MISSING: $p" }
+    foreach ($p in ($changed | Select-Object -First 20)) { Warn "CHANGED: $p" }
+    Check ($missing.Count + $changed.Count -eq 0) "$drv contents match the resized image ($($saved.Count) entries; $($missing.Count) missing, $($changed.Count) changed, $($locked.Count) in use)"
+    if ($Guided) { return }
     Write-Host "`nPOST-CHECK PASSED. When satisfied, delete $bak, $stateFile and $manifestFile." -ForegroundColor Green
+}
+
+# ---------------------------------------------------------------- ready check (before stopping the RAMDisk)
+function Invoke-ReadyCheck {
+    Step "Ready check (read-only; the image is not opened)"
+    $t = { param($cond, $msg) if ($cond) { Ok $msg } else { Write-Host "    FAIL $msg" -ForegroundColor Red; $script:readyBad++ } }
+    $script:readyBad = 0
+    & $t (Is-Admin) "running elevated"
+    & $t $isConfigured "image is the configured RAMDisk image"
+    & $t ($cfgSave -and (Full-Path $cfgSave) -eq $ImagePath) "SaveImageFile is the same file as LoadImageFile"
+    $rp = Get-RegPages
+    & $t ($rp.Param -and $rp.Param -eq $rp.Active) "registry size consistent (Parameters=$($rp.Param), Active=$($rp.Active))"
+    $f = Get-Item -LiteralPath $ImagePath -Force -ErrorAction SilentlyContinue
+    & $t ($f -and $f.Length -eq [long]$rp.Param * 4096 + [RdResize]::HeaderLen + [RdResize]::BitmapBytes([long]$rp.Param)) "image length matches the registry size"
+    $left = @($work, $bak, $stateFile, "$stateFile.new", $rejected, $manifestFile | Where-Object { Test-Path -LiteralPath $_ })
+    & $t ($left.Count -eq 0) "no leftovers from a previous run $($left -join ', ')"
+    $pol = Get-DriverPolicy
+    & $t ($pol -in 'evaluation', 'off') "Windows Driver Policy: $pol (enforced = Windows refuses to load the RAMDisk driver)"
+    if ($pol -eq 'evaluation') { Warn "Windows only tolerates this driver while it keeps being used. Don't leave the RAMDisk stopped for weeks, or Windows will start blocking it." }
+    if ($NewSizeGB) {
+        $new = [long]$NewSizeGB * 1GB; $cur = [long]$rp.Param * 4096; $os = Get-CimInstance Win32_OperatingSystem
+        & $t ($new -gt $cur) "new size $(GiB $new) is larger than the current $(GiB $cur)"
+        & $t ($new -le (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory - 8GB) "new size leaves at least 8 GiB of RAM"
+        & $t ($os.FreePhysicalMemory * 1KB + $cur -ge $new + 2GB) "enough free memory once the current disk is stopped ($(GiB ($os.FreePhysicalMemory * 1KB)) free now)"
+        $free = (Get-PSDrive ([IO.Path]::GetPathRoot($ImagePath).Substring(0, 1))).Free
+        & $t ($free -gt $new + 2GB) "free space for the work copy ($(GiB $free))"
+        if (-not $Guided) { Write-Host "    ASK  Open the RAMDisk GUI: does its maximum disk size allow $($NewSizeGB * 1024) MB? If not, it will refuse to start the resized image." -ForegroundColor Yellow }
+    }
+    $d2 = "$($cfg.DiskDrive)".TrimEnd('\')
+    foreach ($n in 'TEMP', 'TMP') {
+        $v = [Environment]::GetEnvironmentVariable($n, 'User')
+        if (-not $Guided -and $d2 -and $v -like "$d2*") { Warn "user $n is $v. Move it to %LOCALAPPDATA%\Temp and sign out/in before stopping the RAMDisk." }
+    }
+    if ($script:readyBad) { throw "$($script:readyBad) check(s) failed. Do NOT stop the RAMDisk yet." }
+    if ($Guided) { return }
+    Write-Host "`nREADY. Settle any WARN/ASK lines above, then stop the RAMDisk." -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------- verify only
@@ -672,7 +844,7 @@ function Invoke-Verify {
 $DefaultKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\RAMDiskVE\Parameters'
 $logDir = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$logFile = Join-Path $logDir ("{0:yyyyMMdd-HHmmss}-{1}.log" -f (Get-Date), $Mode)
+$logFile = Join-Path $logDir ("{0:yyyyMMdd-HHmmss}-{1}-{2}.log" -f (Get-Date), $Mode, $PID)
 try { Start-Transcript -LiteralPath $logFile | Out-Null; $transcript = $true } catch { $transcript = $false; Write-Warning "Could not start transcript: $($_.Exception.Message)" }
 
 $exitCode = 0
@@ -693,6 +865,7 @@ try {
         'Rollback'  { Invoke-Rollback }
         'PostCheck' { Invoke-PostCheck }
         'Verify'    { Invoke-Verify }
+        'ReadyCheck' { Invoke-ReadyCheck }
     }
 }
 catch {
